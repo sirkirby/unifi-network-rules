@@ -67,7 +67,7 @@ THEN
 
 - A UniFi device running network application 9.0.92 or later.
 - A local account with Admin privileges to the network application. Must not be a UniFi Cloud account.
-- Home Assistant 2025.2 or later with network access to the UniFi device.
+- Home Assistant 2025.8.0 or later with network access to the UniFi device.
 
 ## Configuration
 
@@ -173,7 +173,7 @@ See below for more automation examples using [Services with Triggers](#service-a
 |---------|-------------|------------|
 | `unifi_network_rules.refresh_rules` | Manually refresh all network rules from the UniFi controller | None |
 | `unifi_network_rules.backup_rules` | Create a backup of all firewall policies and traffic routes | `filename`: Name of the backup file to create |
-| `unifi_network_rules.restore_rules` | Restore rules from a backup file | `filename`: Backup file to restore from<br>`name_filter`: (Optional) Only restore rules containing this string<br>`rule_ids`: (Optional) List of specific rule IDs to restore<br>`rule_types`: (Optional) List of rule types to restore (policy, port_forward, traffic_route, qos_rule, port_profile, network, static_route, nat, oon_policy) |
+| `unifi_network_rules.restore_rules` | Restore rules from a backup file. Fails if any selected rule could not be restored | `filename`: Backup file to restore from<br>`force_restore`: (Optional) Also overwrite rules that still exist. By default only missing rules are restored<br>`name_filter`: (Optional) Only restore rules containing this string<br>`rule_ids`: (Optional) List of specific rule IDs to restore<br>`rule_types`: (Optional) List of rule types to restore (policy, port_forward, route, qos_rule, vpn_client, port_profile, network, nat, oon_policy). `route` covers traffic routes and static routes. Missing networks and NAT rules cannot be recreated, only updated |
 | `unifi_network_rules.bulk_update_rules` | Enable or disable multiple rules by name pattern | `state`: true (enable) or false (disable)<br>`name_filter`: String to match in rule names |
 | `unifi_network_rules.delete_rule` | Delete an existing firewall policy by ID | `rule_id`: ID of the rule to delete |
 | `unifi_network_rules.refresh_data` | Refresh data for a specific integration instance or all | `entry_id`: (Optional) Specific integration instance ID |
@@ -957,11 +957,11 @@ mode: single
 
 ### Full and Selective restore
 
-Fully restore the state of all policies
+Fully restore the state of all rules. `force_restore` overwrites rules that still exist; without it, only missing rules are restored. WLANs, devices, firewall zones and VPN servers are not restored.
 
 ```yaml
 alias: Restore all policies from last backup
-description: Restores the backed-up state of all policies, including zones, devices, objects, etc.
+description: Restores the backed-up state of all rules, overwriting those that still exist
 triggers:
   - trigger: state
     entity_id:
@@ -972,6 +972,7 @@ actions:
     metadata: {}
     data:
       filename: unr_daily_backup.json
+      force_restore: true
 mode: single
 ```
 
@@ -990,6 +991,7 @@ actions:
     metadata: {}
     data:
       filename: unr_daily_backup.json
+      force_restore: true
       name_filter: Block Kid
       rule_types:
         - policy

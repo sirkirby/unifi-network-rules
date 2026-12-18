@@ -121,12 +121,13 @@ restore_rules:
       description: >-
         Only restore specific types of rules (optional). Options:
         "policy" (firewall policies, legacy firewall rules, traffic rules),
-        "route" (traffic routes only),
+        "route" (traffic routes and static routes),
         "port_forward" (port forwarding rules),
         "qos_rule" (QoS quality of service rules),
         "vpn_client" (VPN client configurations),
         "port_profile" (switch port profiles),
         "network" (network configurations),
+        "nat" (NAT rules),
         "oon_policy" (Object-Oriented Network policies)
       required: false
       example: '["policy", "route", "qos_rule"]'
@@ -140,6 +141,7 @@ restore_rules:
             - "vpn_client"
             - "port_profile"
             - "network"
+            - "nat"
             - "oon_policy"
           multiple: true
 

@@ -11,7 +11,6 @@ class _Capabilities:
         self._api = api
         self._legacy_firewall = None
         self._zone_based_firewall = None
-        self._legacy_traffic = None
 
     @property
     def legacy_firewall(self) -> bool:
@@ -33,11 +32,6 @@ class _Capabilities:
     def zone_based_firewall(self) -> bool:
         """Return if zone-based firewall is supported."""
         return self._zone_based_firewall is True
-
-    @property
-    def legacy_traffic(self) -> bool:
-        """Return if legacy traffic is supported."""
-        return self._legacy_traffic is True
 
 
 class CapabilitiesMixin:

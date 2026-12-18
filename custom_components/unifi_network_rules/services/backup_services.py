@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import aiofiles
 import voluptuous as vol
@@ -17,11 +18,15 @@ from aiounifi.models.port_forward import PortForward
 from aiounifi.models.traffic_route import TrafficRoute
 from aiounifi.models.traffic_rule import TrafficRule
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from ..const import BACKUP_FILE_PREFIX, BACKUP_LOCATION, DOMAIN, LOGGER
 from ..helpers.id_parser import parse_rule_id
 from ..models.firewall_rule import FirewallRule
+from ..models.nat_rule import NATRule
+from ..models.network import NetworkConf
+from ..models.oon_policy import OONPolicy
 from ..models.qos_rule import QoSRule
 from ..models.static_route import StaticRoute
 from ..models.vpn_config import VPNConfig
@@ -33,6 +38,7 @@ from .constants import (
     SERVICE_BACKUP,
     SERVICE_RESTORE,
 )
+from .rule_services import run_queued
 
 # Schema for backup_rules service
 BACKUP_RULES_SCHEMA = vol.Schema(
@@ -68,6 +74,67 @@ RESTORE_RULES_SCHEMA = vol.Schema(
         ),
     }
 )
+
+
+class _RestoreSpec(NamedTuple):
+    """How to restore one collection of a backup."""
+
+    rule_type: str  # Value of the rule_types filter that selects this collection
+    update_method: str
+    add_method: str | None  # None when the integration cannot create this type
+    model: Callable[[dict[str, Any]], Any]
+
+
+_RESTORE_SPECS = {
+    "firewall_policies": _RestoreSpec("policy", "update_firewall_policy", "add_firewall_policy", FirewallPolicy),
+    "traffic_rules": _RestoreSpec("policy", "update_traffic_rule", "add_traffic_rule", TrafficRule),
+    "port_forwards": _RestoreSpec("port_forward", "update_port_forward", "add_port_forward", PortForward),
+    "legacy_firewall_rules": _RestoreSpec(
+        "policy", "update_legacy_firewall_rule", "add_legacy_firewall_rule", FirewallRule
+    ),
+    "traffic_routes": _RestoreSpec("route", "update_traffic_route", "add_traffic_route", TrafficRoute),
+    "nat_rules": _RestoreSpec("nat", "update_nat_rule", None, NATRule),
+    "static_routes": _RestoreSpec("route", "update_static_route", "add_static_route", StaticRoute),
+    "qos_rules": _RestoreSpec("qos_rule", "update_qos_rule", "add_qos_rule", QoSRule),
+    "vpn_clients": _RestoreSpec("vpn_client", "update_vpn_client", "add_vpn_client", VPNConfig),
+    "port_profiles": _RestoreSpec("port_profile", "update_port_profile", "add_port_profile", dict),
+    "networks": _RestoreSpec("network", "update_network", None, NetworkConf),
+    "oon_policies": _RestoreSpec("oon_policy", "update_oon_policy", "add_oon_policy", OONPolicy),
+}
+
+
+def _rule_id(rule: Any) -> str:
+    """Return the UniFi ID of a rule object or of its raw data."""
+    if isinstance(rule, dict):
+        return rule.get("_id") or rule.get("id") or ""
+    return getattr(rule, "id", None) or ""
+
+
+def _rule_name(rule_dict: dict[str, Any]) -> str:
+    """Return the name of a backed-up rule. Traffic rules, traffic routes and NAT rules only have a description."""
+    return rule_dict.get("name") or rule_dict.get("description") or ""
+
+
+async def _restore_rule(api: Any, spec: _RestoreSpec, rule_dict: dict[str, Any], exists: bool) -> bool:
+    """Write one backed-up rule to the controller.
+
+    Args:
+        api: The UDMAPI instance
+        spec: How to restore this type of rule
+        rule_dict: The backed-up rule
+        exists: Whether the controller still has the rule
+
+    Returns:
+        True if the controller accepted the rule, False otherwise
+    """
+    if exists:
+        return await run_queued(api, getattr(api, spec.update_method), spec.model(rule_dict))
+    if spec.add_method is None:
+        LOGGER.error("Creating rules of type %s is not supported", spec.rule_type)
+        return False
+    # The controller assigns a new ID and rejects a create request that has one
+    new_rule = {key: value for key, value in rule_dict.items() if key not in ("_id", "id")}
+    return await run_queued(api, getattr(api, spec.add_method), new_rule)
 
 
 def create_backup_from_coordinator(coordinator, filename: str, hostname: str = None) -> dict:
@@ -162,8 +229,13 @@ async def async_backup_rules_service(hass: HomeAssistant, coordinators: dict, ca
     }
 
 
-async def async_restore_rules_service(hass: HomeAssistant, coordinators: dict, call: ServiceCall) -> None:
-    """Restore rules from a file."""
+async def async_restore_rules_service(hass: HomeAssistant, coordinators: dict, call: ServiceCall) -> dict[str, Any]:
+    """Restore rules from a file.
+
+    Raises:
+        ValueError: If the backup file is missing or invalid
+        HomeAssistantError: If any selected rule could not be restored
+    """
     entry_id = call.data.get("config_entry_id")
     filename = call.data.get("filename")
     force_restore = call.data.get("force_restore", False)
@@ -186,27 +258,6 @@ async def async_restore_rules_service(hass: HomeAssistant, coordinators: dict, c
         LOGGER.info("Filtering restore to only include rule IDs: %s", rule_ids)
     if name_filter:
         LOGGER.info("Filtering restore to only include rules with names containing: %s", name_filter)
-
-    # Helper function to robustly check if a rule exists
-    def rule_exists_in_collection(rule_dict: dict, collection: list[Any]) -> bool:
-        """Check if a rule exists in a collection, using primarily ID matching.
-
-        First checks by ID, then falls back to minimal attribute matching only for specific cases.
-        """
-        rule_id = rule_dict.get("_id", "")
-
-        # If we have an ID, use that as the primary comparison method
-        if rule_id:
-            for existing_rule in collection:
-                existing_id = getattr(existing_rule, "id", None)
-                if existing_id is None and isinstance(existing_rule, dict):
-                    existing_id = existing_rule.get("_id", None)
-
-                if existing_id == rule_id:
-                    LOGGER.debug("Rule ID match found: %s", rule_id)
-                    return True
-
-        return False
 
     # Get coordinator and API for the specified entry or use the first available one
     if entry_id and entry_id in coordinators:
@@ -252,6 +303,7 @@ async def async_restore_rules_service(hass: HomeAssistant, coordinators: dict, c
 
     # Ensure we have fresh data before processing
     LOGGER.info("Refreshing coordinator data to ensure we have the latest state...")
+    previous_data = coordinator.data or {}
     await coordinator.async_refresh()
 
     # Create an automatic backup of the current state before restoring
@@ -279,806 +331,86 @@ async def async_restore_rules_service(hass: HomeAssistant, coordinators: dict, c
     else:
         LOGGER.info("Selective restore mode - only restoring rules that don't already exist")
 
-    # Define a function to determine if a rule should be restored (handles filtering)
-    async def should_restore(rule_dict: dict, rule_type: str) -> bool:
-        """Determine if a rule should be restored based on filters.
-
-        Applies rule_ids, name_filter, and rule_types filters.
-        Does NOT check if the rule exists - that's handled separately.
-
-        Returns True if the rule passes all filters and should be restored.
-        """
-        # Check if rule has required fields
-        if "_id" not in rule_dict:
+    def is_selected(rule_dict: dict[str, Any], spec: _RestoreSpec) -> bool:
+        """Return whether the service call's filters select a rule."""
+        if rule_ids and _rule_id(rule_dict) not in rule_ids:
             return False
-
-        rule_id = rule_dict["_id"]
-
-        # Apply rule_ids filter if specified
-        if rule_ids and rule_id not in rule_ids:
-            LOGGER.debug("Rule %s not in specified rule_ids list, skipping", rule_id)
+        if name_filter and name_filter.lower() not in _rule_name(rule_dict).lower():
             return False
+        return not rule_types or spec.rule_type in rule_types
 
-        # Apply name_filter if specified
-        if name_filter:
-            rule_name = rule_dict.get("name", "")
-            if not rule_name or name_filter.lower() not in rule_name.lower():
-                LOGGER.debug("Rule name '%s' doesn't match filter '%s', skipping", rule_name, name_filter)
-                return False
+    restore_counts: dict[str, int] = {}
+    skip_counts: dict[str, int] = {}
+    failed_counts: dict[str, int] = {}
+    for collection, spec in _RESTORE_SPECS.items():
+        if collection not in backup_entry:
+            continue
 
-        # Apply rule_types filter if specified
-        if rule_types:
-            # Map rule_type to the corresponding type in rule_types
-            rule_type_map = {
-                # Standard selectable types in service schema
-                "firewall_policy": "policy",  # Newer version of rules
-                "port_forward": "port_forward",
-                "traffic_route": "route",
-                "static_route": "route",  # Static routes
-                "nat": "nat",
-                # Legacy types - older controllers will have these instead of firewall_policy
-                "legacy_firewall": "policy",  # Maps to policy as it's the older version
-                "traffic_rule": "policy",  # Maps to policy as it's the older version of firewall rules
-                "legacy_traffic": "policy",  # Maps to policy as it's the older version of firewall rules
-                "qos_rule": "qos_rule",  # Maps to qos_rule as it's the newer version of QoS rules
-                "vpn_client": "vpn_client",  # Maps to vpn_client as it's the newer version of VPN clients
-                "port_profile": "port_profile",  # Switch port profiles
-                "network": "network",  # Network configurations
-                "oon_policy": "oon_policy",  # Object-Oriented Network policies
-            }
-            mapped_type = rule_type_map.get(rule_type)
+        current_rules = coordinator.data.get(collection) or []
+        existing_ids = {_rule_id(rule) for rule in current_rules}
+        # API reads return an empty list on errors, which would make every rule look deleted and restore duplicates
+        read_failed = not current_rules and bool(previous_data.get(collection))
+        if read_failed:
+            LOGGER.error(
+                "Not restoring %s: the controller returned none, but had some before this restore. "
+                "If they were all just deleted, run the restore again",
+                collection,
+            )
+        restored = skipped = failed = 0
 
-            # Only apply rule_types filter if it's specified
-            if rule_types and mapped_type not in rule_types:
-                LOGGER.debug(
-                    "Rule type %s (mapped to %s) not in specified rule_types list, skipping", rule_type, mapped_type
-                )
-                return False
+        for rule_dict in backup_entry[collection]:
+            rule_id = _rule_id(rule_dict)
+            exists = rule_id in existing_ids
+            if not rule_id or not is_selected(rule_dict, spec) or (exists and not force_restore):
+                skipped += 1
+                continue
 
-        # All filters passed
-        return True
+            try:
+                success = not read_failed and await _restore_rule(api, spec, rule_dict, exists)
+            except Exception as err:
+                LOGGER.error("Error restoring rule: %s", err)
+                success = False
 
-    # Using queue_api_operation for all API calls to prevent rate limiting
-    # and avoid overwhelming the UniFi controller with too many concurrent requests.
-    # This queues operations and executes them at a controlled rate.
-
-    # Restore firewall policies
-    restore_counts = {}
-    skip_counts = {}
-    if "firewall_policies" in backup_entry and hasattr(api, "update_firewall_policy"):
-        restore_counts["firewall_policies"] = 0
-        skip_counts["firewall_policies"] = 0
-        LOGGER.info("Restoring firewall policies...")
-        for rule_dict in backup_entry["firewall_policies"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "firewall_policy")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "firewall_policies" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["firewall_policies"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = FirewallPolicy(rule_dict)
-                        await api.queue_api_operation(api.update_firewall_policy, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["firewall_policies"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new firewall policy based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        await api.queue_api_operation(api.add_firewall_policy, add_rule_dict)
-
-                    restore_counts["firewall_policies"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring firewall policy %s: %s", rule_id, err)
+            if success:
+                restored += 1
             else:
-                skip_counts["firewall_policies"] += 1
-
-        LOGGER.info(
-            "Processed %d firewall policies (restored: %d, skipped: %d)",
-            restore_counts["firewall_policies"] + skip_counts["firewall_policies"],
-            restore_counts["firewall_policies"],
-            skip_counts["firewall_policies"],
-        )
-
-    # Restore traffic rules
-    if "traffic_rules" in backup_entry and hasattr(api, "update_traffic_rule"):
-        restore_counts["traffic_rules"] = 0
-        skip_counts["traffic_rules"] = 0
-        LOGGER.info("Restoring traffic rules...")
-        for rule_dict in backup_entry["traffic_rules"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "traffic_rule")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "traffic_rules" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["traffic_rules"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = TrafficRule(rule_dict)
-                        await api.queue_api_operation(api.update_traffic_rule, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["traffic_rules"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new traffic rule based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        await api.queue_api_operation(api.add_traffic_rule, add_rule_dict)
-
-                    restore_counts["traffic_rules"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring traffic rule %s: %s", rule_id, err)
-            else:
-                skip_counts["traffic_rules"] += 1
-
-        LOGGER.info(
-            "Processed %d traffic rules (restored: %d, skipped: %d)",
-            restore_counts["traffic_rules"] + skip_counts["traffic_rules"],
-            restore_counts["traffic_rules"],
-            skip_counts["traffic_rules"],
-        )
-
-    # Restore port forwards
-    if "port_forwards" in backup_entry and hasattr(api, "update_port_forward"):
-        restore_counts["port_forwards"] = 0
-        skip_counts["port_forwards"] = 0
-        LOGGER.info("Restoring port forwards...")
-        for rule_dict in backup_entry["port_forwards"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "port_forward")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "port_forwards" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["port_forwards"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = PortForward(rule_dict)
-                        await api.queue_api_operation(api.update_port_forward, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["port_forwards"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new port forward rule based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        # Let the UniFi API handle validation itself
-                        await api.queue_api_operation(api.add_port_forward, add_rule_dict)
-
-                    restore_counts["port_forwards"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring port forward %s: %s", rule_id, err)
-            else:
-                skip_counts["port_forwards"] += 1
-
-        LOGGER.info(
-            "Processed %d port forwards (restored: %d, skipped: %d)",
-            restore_counts["port_forwards"] + skip_counts["port_forwards"],
-            restore_counts["port_forwards"],
-            skip_counts["port_forwards"],
-        )
-
-    # Restore legacy firewall rules
-    if "legacy_firewall_rules" in backup_entry and api.capabilities.legacy_firewall:
-        restore_counts["legacy_firewall_rules"] = 0
-        skip_counts["legacy_firewall_rules"] = 0
-        LOGGER.info("Restoring legacy firewall rules...")
-        for rule_dict in backup_entry["legacy_firewall_rules"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "legacy_firewall")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "legacy_firewall_rules" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["legacy_firewall_rules"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = FirewallRule(rule_dict)
-                        await api.queue_api_operation(api.update_legacy_firewall_rule, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["legacy_firewall_rules"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new firewall rule based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        await api.queue_api_operation(api.add_legacy_firewall_rule, add_rule_dict)
-
-                    restore_counts["legacy_firewall_rules"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring legacy firewall rule %s: %s", rule_id, err)
-            else:
-                skip_counts["legacy_firewall_rules"] += 1
-
-        LOGGER.info(
-            "Processed %d legacy firewall rules (restored: %d, skipped: %d)",
-            restore_counts["legacy_firewall_rules"] + skip_counts["legacy_firewall_rules"],
-            restore_counts["legacy_firewall_rules"],
-            skip_counts["legacy_firewall_rules"],
-        )
-
-    # Restore legacy traffic rules
-    if "legacy_traffic_rules" in backup_entry and api.capabilities.legacy_traffic:
-        restore_counts["legacy_traffic_rules"] = 0
-        skip_counts["legacy_traffic_rules"] = 0
-        LOGGER.info("Restoring legacy traffic rules...")
-        for rule_dict in backup_entry["legacy_traffic_rules"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "legacy_traffic")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "legacy_traffic_rules" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["legacy_traffic_rules"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = TrafficRule(rule_dict)
-                        await api.queue_api_operation(api.update_legacy_traffic_rule, rule_obj)
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new legacy traffic rule based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        await api.queue_api_operation(api.add_legacy_traffic_rule, add_rule_dict)
-
-                    restore_counts["legacy_traffic_rules"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring legacy traffic rule %s: %s", rule_id, err)
-            else:
-                skip_counts["legacy_traffic_rules"] += 1
-
-        LOGGER.info(
-            "Processed %d legacy traffic rules (restored: %d, skipped: %d)",
-            restore_counts["legacy_traffic_rules"] + skip_counts["legacy_traffic_rules"],
-            restore_counts["legacy_traffic_rules"],
-            skip_counts["legacy_traffic_rules"],
-        )
-
-    # Restore traffic routes
-    if "traffic_routes" in backup_entry and hasattr(api, "update_traffic_route"):
-        restore_counts["traffic_routes"] = 0
-        skip_counts["traffic_routes"] = 0
-        LOGGER.info("Restoring traffic routes...")
-        for rule_dict in backup_entry["traffic_routes"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "traffic_route")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "traffic_routes" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["traffic_routes"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = TrafficRoute(rule_dict)
-                        await api.queue_api_operation(api.update_traffic_route, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["traffic_routes"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new traffic route based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        # Let the UniFi API handle validation itself
-                        await api.queue_api_operation(api.add_traffic_route, add_rule_dict)
-
-                    restore_counts["traffic_routes"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring traffic route %s: %s", rule_id, err)
-            else:
-                skip_counts["traffic_routes"] += 1
-
-        LOGGER.info(
-            "Processed %d traffic routes (restored: %d, skipped: %d)",
-            restore_counts["traffic_routes"] + skip_counts["traffic_routes"],
-            restore_counts["traffic_routes"],
-            skip_counts["traffic_routes"],
-        )
-
-    # Restore NAT rules (custom)
-    if "nat_rules" in backup_entry and hasattr(api, "update_nat_rule"):
-        restore_counts["nat_rules"] = 0
-        skip_counts["nat_rules"] = 0
-        LOGGER.info("Restoring NAT rules...")
-        for rule_dict in backup_entry["nat_rules"]:
-            rule_id = rule_dict.get("_id", "")
-
-            should_restore_rule = await should_restore(rule_dict, "nat")
-
-            if should_restore_rule:
-                rule_exists = False
-                if "nat_rules" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["nat_rules"])
-
-                try:
-                    from ..models.nat_rule import NATRule
-
-                    if rule_exists and force_restore:
-                        rule_obj = NATRule(rule_dict)
-                        await api.queue_api_operation(api.update_nat_rule, rule_obj)
-                    elif rule_exists:
-                        skip_counts["nat_rules"] += 1
-                    else:
-                        # Creation of NAT rules via API is not supported by this integration
-                        LOGGER.warning(
-                            "Skipping creation of NAT rule %s - creating new NAT rules is not supported via restore.",
-                            rule_id,
-                        )
-                        skip_counts["nat_rules"] += 1
-
-                    restore_counts["nat_rules"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring NAT rule %s: %s", rule_id, err)
-            else:
-                skip_counts["nat_rules"] += 1
-
-        LOGGER.info(
-            "Processed %d NAT rules (restored: %d, skipped: %d)",
-            restore_counts["nat_rules"] + skip_counts["nat_rules"],
-            restore_counts["nat_rules"],
-            skip_counts["nat_rules"],
-        )
-
-    # Restore static routes
-    if "static_routes" in backup_entry and hasattr(api, "update_static_route"):
-        restore_counts["static_routes"] = 0
-        skip_counts["static_routes"] = 0
-        LOGGER.info("Restoring static routes...")
-        for rule_dict in backup_entry["static_routes"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "static_route")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "static_routes" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["static_routes"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = StaticRoute(rule_dict)
-                        await api.queue_api_operation(api.update_static_route, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["static_routes"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new static route based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        # Let the UniFi API handle validation itself
-                        await api.queue_api_operation(api.add_static_route, add_rule_dict)
-
-                    restore_counts["static_routes"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring static route %s: %s", rule_id, err)
-            else:
-                skip_counts["static_routes"] += 1
-
-        LOGGER.info(
-            "Processed %d static routes (restored: %d, skipped: %d)",
-            restore_counts["static_routes"] + skip_counts["static_routes"],
-            restore_counts["static_routes"],
-            skip_counts["static_routes"],
-        )
-
-    # Restore QoS rules
-    if "qos_rules" in backup_entry and hasattr(api, "update_qos_rule"):
-        restore_counts["qos_rules"] = 0
-        skip_counts["qos_rules"] = 0
-        LOGGER.info("Restoring QoS rules...")
-        for rule_dict in backup_entry["qos_rules"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "qos_rule")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "qos_rules" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["qos_rules"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = QoSRule(rule_dict)
-                        await api.queue_api_operation(api.update_qos_rule, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["qos_rules"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new QoS rule based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        # Let the UniFi API handle validation itself
-                        await api.queue_api_operation(api.add_qos_rule, add_rule_dict)
-
-                    restore_counts["qos_rules"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring QoS rule %s: %s", rule_id, err)
-            else:
-                skip_counts["qos_rules"] += 1
-
-        LOGGER.info(
-            "Processed %d QoS rules (restored: %d, skipped: %d)",
-            restore_counts["qos_rules"] + skip_counts["qos_rules"],
-            restore_counts["qos_rules"],
-            skip_counts["qos_rules"],
-        )
-
-    # Restore VPN clients
-    if "vpn_clients" in backup_entry and hasattr(api, "update_vpn_client"):
-        restore_counts["vpn_clients"] = 0
-        skip_counts["vpn_clients"] = 0
-        LOGGER.info("Restoring VPN clients...")
-        for rule_dict in backup_entry["vpn_clients"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "vpn_client")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "vpn_clients" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["vpn_clients"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Convert to typed object for update
-                        rule_obj = VPNConfig(rule_dict)
-                        await api.queue_api_operation(api.update_vpn_client, rule_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["vpn_clients"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new VPN client based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        # Let the UniFi API handle validation itself
-                        await api.queue_api_operation(api.add_vpn_client, add_rule_dict)
-
-                    restore_counts["vpn_clients"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring VPN client %s: %s", rule_id, err)
-            else:
-                skip_counts["vpn_clients"] += 1
-
-        LOGGER.info(
-            "Processed %d VPN clients (restored: %d, skipped: %d)",
-            restore_counts["vpn_clients"] + skip_counts["vpn_clients"],
-            restore_counts["vpn_clients"],
-            skip_counts["vpn_clients"],
-        )
-
-    # Restore port profiles
-    if "port_profiles" in backup_entry and hasattr(api, "update_port_profile"):
-        restore_counts["port_profiles"] = 0
-        skip_counts["port_profiles"] = 0
-        LOGGER.info("Restoring port profiles...")
-        for rule_dict in backup_entry["port_profiles"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "port_profile")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "port_profiles" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["port_profiles"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        await api.queue_api_operation(api.update_port_profile, rule_dict)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["port_profiles"] += 1
-                    else:
-                        # Use add method when the rule doesn't exist
-                        LOGGER.debug("Creating new port profile based on %s", rule_id)
-                        # For adding new rules, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to avoid InvalidObject errors
-
-                        await api.queue_api_operation(api.add_port_profile, add_rule_dict)
-
-                    restore_counts["port_profiles"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring port profile %s: %s", rule_id, err)
-            else:
-                skip_counts["port_profiles"] += 1
-
-        LOGGER.info(
-            "Processed %d port profiles (restored: %d, skipped: %d)",
-            restore_counts["port_profiles"] + skip_counts["port_profiles"],
-            restore_counts["port_profiles"],
-            skip_counts["port_profiles"],
-        )
-
-    # Restore networks
-    if "networks" in backup_entry and hasattr(api, "update_network"):
-        restore_counts["networks"] = 0
-        skip_counts["networks"] = 0
-        LOGGER.info("Restoring networks...")
-        for rule_dict in backup_entry["networks"]:
-            rule_id = rule_dict.get("_id", "")
-
-            # Apply filters first (networks are now pre-filtered during backup)
-            should_restore_rule = await should_restore(rule_dict, "network")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "networks" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["networks"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug("Rule %s exists and force_restore is True, updating existing rule", rule_id)
-                        # Create NetworkConf object for update
-                        from ..models.network import NetworkConf
-
-                        network_obj = NetworkConf(rule_dict)
-                        await api.queue_api_operation(api.update_network, network_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "Rule %s already exists, skipping (use force_restore=True to update existing rules)",
-                            rule_id,
-                        )
-                        skip_counts["networks"] += 1
-                    else:
-                        # Networks are typically infrastructure - adding new ones should be rare
-                        # Log this as a warning since it might be unexpected
-                        LOGGER.warning("Creating new network based on %s - this may affect infrastructure", rule_id)
-                        # For adding new networks, we typically don't remove the ID as they might need specific IDs
-                        # But we should be careful about this operation
-                        add_rule_dict = rule_dict.copy()
-                        if "_id" in add_rule_dict:
-                            del add_rule_dict["_id"]  # Remove ID to let UniFi assign one
-
-                        # Note: There might not be an add_network method - networks are often pre-existing
-                        # Check if the method exists before calling
-                        if hasattr(api, "add_network"):
-                            await api.queue_api_operation(api.add_network, add_rule_dict)
-                        else:
-                            LOGGER.warning("API does not support adding new networks, skipping creation of %s", rule_id)
-                            skip_counts["networks"] += 1
-                            continue
-
-                    restore_counts["networks"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring network %s: %s", rule_id, err)
-            else:
-                skip_counts["networks"] += 1
-
-        LOGGER.info(
-            "Processed %d networks (restored: %d, skipped: %d)",
-            restore_counts["networks"] + skip_counts["networks"],
-            restore_counts["networks"],
-            skip_counts["networks"],
-        )
-
-    # Restore OON policies
-    if "oon_policies" in backup_entry and hasattr(api, "update_oon_policy"):
-        restore_counts["oon_policies"] = 0
-        skip_counts["oon_policies"] = 0
-        LOGGER.info("Restoring OON policies...")
-        for rule_dict in backup_entry["oon_policies"]:
-            rule_id = rule_dict.get("_id") or rule_dict.get("id", "")
-
-            # Apply filters first
-            should_restore_rule = await should_restore(rule_dict, "oon_policy")
-
-            if should_restore_rule:
-                # Check if this rule already exists in the system
-                rule_exists = False
-                if "oon_policies" in coordinator.data:
-                    rule_exists = rule_exists_in_collection(rule_dict, coordinator.data["oon_policies"])
-
-                try:
-                    if rule_exists and force_restore:
-                        # Use update method when the rule exists and we're forcing an update
-                        LOGGER.debug(
-                            "OON policy %s exists and force_restore is True, updating existing policy", rule_id
-                        )
-                        from ..models.oon_policy import OONPolicy
-
-                        policy_obj = OONPolicy(rule_dict)
-                        await api.queue_api_operation(api.update_oon_policy, policy_obj)
-                    elif rule_exists:
-                        # Rule exists but force_restore is False, so skip it
-                        LOGGER.debug(
-                            "OON policy %s already exists, skipping (use force_restore=True to update existing policies)",
-                            rule_id,
-                        )
-                        skip_counts["oon_policies"] += 1
-                    else:
-                        # Use add method when the policy doesn't exist
-                        LOGGER.debug("Creating new OON policy based on %s", rule_id)
-                        # For adding new policies, create a copy without the _id field
-                        # to let the API assign a new ID
-                        add_policy_dict = rule_dict.copy()
-                        if "_id" in add_policy_dict:
-                            del add_policy_dict["_id"]  # Remove ID to avoid InvalidObject errors
-                        if "id" in add_policy_dict:
-                            del add_policy_dict["id"]  # Remove ID to avoid InvalidObject errors
-
-                        # Create the new policy
-                        await api.queue_api_operation(api.add_oon_policy, add_policy_dict)
-
-                    restore_counts["oon_policies"] += 1
-                except Exception as err:
-                    LOGGER.error("Error restoring OON policy %s: %s", rule_id, err)
-            else:
-                skip_counts["oon_policies"] += 1
-
-        LOGGER.info(
-            "Processed %d OON policies (restored: %d, skipped: %d)",
-            restore_counts["oon_policies"] + skip_counts["oon_policies"],
-            restore_counts["oon_policies"],
-            skip_counts["oon_policies"],
-        )
+                failed += 1
+                LOGGER.error("Failed to restore %s rule %s (%s)", collection, _rule_name(rule_dict), rule_id)
+
+        restore_counts[collection] = restored
+        skip_counts[collection] = skipped
+        failed_counts[collection] = failed
+        LOGGER.info("Processed %s (restored: %d, skipped: %d, failed: %d)", collection, restored, skipped, failed)
+
+    unsupported = [collection for collection in backup_entry if collection not in _RESTORE_SPECS]
+    if unsupported:
+        LOGGER.info("Not restored, because restoring these types is not supported: %s", ", ".join(unsupported))
 
     # Refresh data after restore
     await coordinator.async_refresh()
 
     total_restored = sum(restore_counts.values())
     total_skipped = sum(skip_counts.values())
-    total_processed = total_restored + total_skipped
+    total_failed = sum(failed_counts.values())
     LOGGER.info(
-        "Completed restoring rules from %s (processed: %d, restored: %d, skipped: %d)",
+        "Completed restoring rules from %s (restored: %d, skipped: %d, failed: %d)",
         backup_path,
-        total_processed,
         total_restored,
         total_skipped,
+        total_failed,
     )
+
+    if total_failed:
+        raise HomeAssistantError(
+            f"Failed to restore {total_failed} of {total_failed + total_restored} rules from {filename}. "
+            f"See the log for details. The rules as they were before the restore are in {auto_backup_filename}"
+        )
 
     return {
         "status": "success",
         "filename": filename,
         "path": backup_path,
-        "rule_types_restored": list(backup_data["rules"].keys()),
+        "rule_types_restored": list(restore_counts),
         "restore_counts": restore_counts,
         "skip_counts": skip_counts,
         "total_restored": total_restored,
@@ -1152,43 +484,3 @@ async def async_setup_backup_services(hass: HomeAssistant, coordinators: dict) -
             }
         ),
     )
-
-    async def _queue_backup_operation(self, target_path: str, rule_types: list[str]) -> bool:
-        """Queue a backup operation to prevent rate limiting.
-
-        Args:
-            target_path: Path to save the backup file
-            rule_types: List of rule types to include in the backup
-
-        Returns:
-            bool: Success of the backup operation
-        """
-        LOGGER.debug("Queueing backup operation for rule types: %s", rule_types)
-        try:
-            # Use the general API queue for potentially intensive operations
-            future = await self.api.queue_api_operation(self._create_backup, target_path, rule_types)
-            result = await future
-            return result
-        except Exception as err:
-            LOGGER.error("Error in queued backup operation: %s", err)
-            return False
-
-    async def _queue_restore_operation(self, source_path: str, rule_types: list[str]) -> bool:
-        """Queue a restore operation to prevent rate limiting.
-
-        Args:
-            source_path: Path to the backup file
-            rule_types: List of rule types to restore
-
-        Returns:
-            bool: Success of the restore operation
-        """
-        LOGGER.debug("Queueing restore operation for rule types: %s", rule_types)
-        try:
-            # Use the general API queue for potentially intensive operations
-            future = await self.api.queue_api_operation(self._restore_from_backup, source_path, rule_types)
-            result = await future
-            return result
-        except Exception as err:
-            LOGGER.error("Error in queued restore operation: %s", err)
-            return False
