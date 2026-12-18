@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from typing import Any
+
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
@@ -61,6 +64,65 @@ def find_entity_by_unique_id(hass: HomeAssistant, unique_id: str) -> str | None:
     if entity_id:
         return entity_id
     return None
+
+
+# API method that sets the enabled state of each rule type
+_SET_STATE_METHODS = {
+    "firewall_policies": "toggle_firewall_policy",
+    "traffic_rules": "toggle_traffic_rule",
+    "port_forwards": "toggle_port_forward",
+    "traffic_routes": "toggle_traffic_route",
+    "static_routes": "toggle_static_route",
+    "legacy_firewall_rules": "toggle_legacy_firewall_rule",
+    "qos_rules": "toggle_qos_rule",
+    "wlans": "toggle_wlan",
+    "vpn_clients": "toggle_vpn_config",
+    "vpn_servers": "toggle_vpn_config",
+    "devices": "set_device_led",
+    "nat_rules": "toggle_nat_rule",
+    "oon_policies": "toggle_oon_policy",
+}
+_SETTABLE_RULE_TYPES = {*_SET_STATE_METHODS, "port_profiles", "networks"}
+
+
+async def _run_queued(api: Any, operation: Callable[..., Awaitable[Any]], *args: Any) -> bool:
+    """Queue an API operation and wait for its outcome.
+
+    queue_api_operation returns a future, which is truthy whatever the outcome, so it has to be awaited.
+    """
+    future = await api.queue_api_operation(operation, *args)
+    return bool(await future)
+
+
+async def _set_rule_state(api: Any, rule_type: str, rule_obj: Any, enabled: bool) -> bool:
+    """Set a rule to an explicit enabled state.
+
+    Args:
+        api: The UDMAPI instance
+        rule_type: Service rule type (e.g., "qos_rules")
+        rule_obj: The rule object to change
+        enabled: The desired state
+
+    Returns:
+        True if the API reported success, False otherwise
+    """
+    if rule_type == "networks":
+
+        async def network_toggle_wrapper(network_obj: Any) -> bool:
+            network_obj.raw["enabled"] = enabled
+            return await api.update_network(network_obj)
+
+        return await _run_queued(api, network_toggle_wrapper, rule_obj)
+
+    if rule_type == "port_profiles":
+        # No preferred native network: the API picks a default when enabling needs one
+        return await _run_queued(api, api.toggle_port_profile, rule_obj, None, enabled)
+
+    method = _SET_STATE_METHODS.get(rule_type)
+    if method is None:
+        LOGGER.error("Rule type %s cannot be enabled or disabled", rule_type)
+        return False
+    return await _run_queued(api, getattr(api, method), rule_obj, enabled)
 
 
 async def async_toggle_rule(hass: HomeAssistant, coordinators: dict, call: ServiceCall) -> None:
@@ -148,44 +210,6 @@ async def async_toggle_rule(hass: HomeAssistant, coordinators: dict, call: Servi
             return next((p for p in policies if p.id == rule_id), None)
         return None
 
-    # Function to toggle rule based on its type
-    async def toggle_rule(api, rule_type, rule_obj):
-        if rule_type == "firewall_policies":
-            return await api.queue_api_operation(api.toggle_firewall_policy, rule_obj)
-        elif rule_type == "traffic_rules":
-            return await api.queue_api_operation(api.toggle_traffic_rule, rule_obj)
-        elif rule_type == "port_forwards":
-            return await api.queue_api_operation(api.toggle_port_forward, rule_obj)
-        elif rule_type == "traffic_routes":
-            return await api.queue_api_operation(api.toggle_traffic_route, rule_obj)
-        elif rule_type == "legacy_firewall_rules":
-            return await api.queue_api_operation(api.toggle_legacy_firewall_rule, rule_obj)
-        elif rule_type == "qos_rules":
-            return await api.queue_api_operation(api.toggle_qos_rule, rule_obj)
-        elif rule_type == "wlans":
-            return await api.queue_api_operation(api.toggle_wlan, rule_obj)
-        elif rule_type in ["vpn_clients", "vpn_servers"]:
-            return await api.queue_api_operation(api.toggle_vpn_config, rule_obj)
-        elif rule_type == "port_profiles":
-            return await api.queue_api_operation(api.toggle_port_profile, rule_obj)
-        elif rule_type == "networks":
-            # Networks use custom toggle logic with enabled state
-            async def network_toggle_wrapper(network_obj):
-                # Force the desired enabled state in the payload
-                if hasattr(network_obj, "raw"):
-                    network_obj.raw["enabled"] = enabled
-                return await api.update_network(network_obj)
-
-            return await api.queue_api_operation(network_toggle_wrapper, rule_obj)
-        elif rule_type == "devices":
-            # Device LEDs use set_device_led with enabled state
-            return await api.queue_api_operation(api.set_device_led, rule_obj, enabled)
-        elif rule_type == "nat_rules":
-            return await api.queue_api_operation(api.toggle_nat_rule, rule_obj)
-        elif rule_type == "oon_policies":
-            return await api.queue_api_operation(api.toggle_oon_policy, rule_obj)
-        return False
-
     for coordinator in coordinators.values():
         api = coordinator.api
         try:
@@ -193,7 +217,7 @@ async def async_toggle_rule(hass: HomeAssistant, coordinators: dict, call: Servi
                 # If rule_type is specified, use it directly
                 rule_obj = await get_rule_by_id(api, rule_type, rule_id)
                 if rule_obj:
-                    if await toggle_rule(api, rule_type, rule_obj):
+                    if await _set_rule_state(api, rule_type, rule_obj, enabled):
                         success = True
                         break
             else:
@@ -217,13 +241,12 @@ async def async_toggle_rule(hass: HomeAssistant, coordinators: dict, call: Servi
                     try:
                         rule_obj = await get_rule_by_id(api, type_name, rule_id)
                         if rule_obj:
-                            if await toggle_rule(api, type_name, rule_obj):
+                            if await _set_rule_state(api, type_name, rule_obj, enabled):
                                 success = True
                                 LOGGER.info("Successfully toggled rule using type: %s", type_name)
                                 break
-                    except Exception:
-                        # Continue trying other types
-                        pass
+                    except Exception as err:
+                        LOGGER.debug("Rule %s not handled as %s: %s", rule_id, type_name, err)
                 if success:
                     break
         except Exception as err:
@@ -275,23 +298,23 @@ async def async_delete_rule(hass: HomeAssistant, coordinators: dict, call: Servi
     async def delete_rule(api, rule_type, rule_id):
         """Delete a rule by its type."""
         if rule_type == "firewall_policies":
-            return await api.queue_api_operation(api.remove_firewall_policy, rule_id)
+            return await _run_queued(api, api.remove_firewall_policy, rule_id)
         elif rule_type == "traffic_rules":
-            return await api.queue_api_operation(api.remove_traffic_rule, rule_id)
+            return await _run_queued(api, api.remove_traffic_rule, rule_id)
         elif rule_type == "port_forwards":
-            return await api.queue_api_operation(api.remove_port_forward, rule_id)
+            return await _run_queued(api, api.remove_port_forward, rule_id)
         elif rule_type == "traffic_routes":
-            return await api.queue_api_operation(api.remove_traffic_route, rule_id)
+            return await _run_queued(api, api.remove_traffic_route, rule_id)
         elif rule_type == "legacy_firewall_rules":
-            return await api.queue_api_operation(api.remove_legacy_firewall_rule, rule_id)
+            return await _run_queued(api, api.remove_legacy_firewall_rule, rule_id)
         elif rule_type == "qos_rules":
-            return await api.queue_api_operation(api.remove_qos_rule, rule_id)
+            return await _run_queued(api, api.remove_qos_rule, rule_id)
         elif rule_type in ["vpn_clients", "vpn_servers"]:
-            return await api.queue_api_operation(api.remove_vpn_config, rule_id)
+            return await _run_queued(api, api.remove_vpn_config, rule_id)
         elif rule_type == "port_profiles":
-            return await api.queue_api_operation(api.remove_port_profile, rule_id)
+            return await _run_queued(api, api.remove_port_profile, rule_id)
         elif rule_type == "oon_policies":
-            return await api.queue_api_operation(api.remove_oon_policy, rule_id)
+            return await _run_queued(api, api.remove_oon_policy, rule_id)
         # Note: Networks and devices are not supported for deletion via this service
         # Networks are infrastructure components and devices are physical hardware
         return False
@@ -325,9 +348,8 @@ async def async_delete_rule(hass: HomeAssistant, coordinators: dict, call: Servi
                             success = True
                             LOGGER.info("Successfully deleted rule %s using type: %s", rule_id, type_name)
                             break
-                    except Exception:
-                        # Continue trying other types
-                        pass
+                    except Exception as err:
+                        LOGGER.debug("Rule %s not handled as %s: %s", rule_id, type_name, err)
                 if success:
                     break
         except Exception as err:
@@ -348,6 +370,7 @@ async def async_bulk_update_rules(hass: HomeAssistant, coordinators: dict, call:
     name_filter = call.data[CONF_NAME_FILTER].lower()
     desired_state = call.data[CONF_STATE]
     updated_count = 0
+    failed_count = 0
 
     # Check if we have any coordinators
     if not coordinators:
@@ -363,39 +386,7 @@ async def async_bulk_update_rules(hass: HomeAssistant, coordinators: dict, call:
 
         # Only toggle if the current state is different from desired state
         if current_state != desired_state:
-            if rule_type == "firewall_policies":
-                return await api.queue_api_operation(api.toggle_firewall_policy, rule_obj)
-            elif rule_type == "traffic_rules":
-                return await api.queue_api_operation(api.toggle_traffic_rule, rule_obj)
-            elif rule_type == "port_forwards":
-                return await api.queue_api_operation(api.toggle_port_forward, rule_obj)
-            elif rule_type == "traffic_routes":
-                return await api.queue_api_operation(api.toggle_traffic_route, rule_obj)
-            elif rule_type == "legacy_firewall_rules":
-                return await api.queue_api_operation(api.toggle_legacy_firewall_rule, rule_obj)
-            elif rule_type == "qos_rules":
-                return await api.queue_api_operation(api.toggle_qos_rule, rule_obj)
-            elif rule_type == "wlans":
-                return await api.queue_api_operation(api.toggle_wlan, rule_obj)
-            elif rule_type in ["vpn_clients", "vpn_servers"]:
-                return await api.queue_api_operation(api.toggle_vpn_config, rule_obj)
-            elif rule_type == "port_profiles":
-                return await api.queue_api_operation(api.toggle_port_profile, rule_obj)
-            elif rule_type == "networks":
-                # Networks use custom toggle logic with enabled state
-                async def network_toggle_wrapper(network_obj):
-                    if hasattr(network_obj, "raw"):
-                        network_obj.raw["enabled"] = desired_state
-                    return await api.update_network(network_obj)
-
-                return await api.queue_api_operation(network_toggle_wrapper, rule_obj)
-            elif rule_type == "devices":
-                # Device LEDs use set_device_led with desired state
-                return await api.queue_api_operation(api.set_device_led, rule_obj, desired_state)
-            elif rule_type == "nat_rules":
-                return await api.queue_api_operation(api.toggle_nat_rule, rule_obj)
-            elif rule_type == "oon_policies":
-                return await api.queue_api_operation(api.toggle_oon_policy, rule_obj)
+            return await _set_rule_state(api, rule_type, rule_obj, desired_state)
         return True  # Already in desired state
 
     entity_registry = async_get_entity_registry(hass)
@@ -418,7 +409,7 @@ async def async_bulk_update_rules(hass: HomeAssistant, coordinators: dict, call:
 
                     # Look through rule collections to find matching unique_id
                     for rule_type, rules in coordinator.data.items():
-                        if not rules:
+                        if not rules or rule_type not in _SETTABLE_RULE_TYPES:
                             continue
 
                         for rule in rules:
@@ -438,7 +429,10 @@ async def async_bulk_update_rules(hass: HomeAssistant, coordinators: dict, call:
                                             desired_state,
                                             entity_id,
                                         )
+                                    else:
+                                        failed_count += 1
                                 except Exception as err:
+                                    failed_count += 1
                                     LOGGER.error("Failed to update entity %s rule: %s", entity_id, err)
 
     # Also ensure we check directly in coordinator data for rules that might not have entities
@@ -449,7 +443,7 @@ async def async_bulk_update_rules(hass: HomeAssistant, coordinators: dict, call:
 
         # Find and update matching rules by name
         for rule_type, rules in coordinator.data.items():
-            if not rules:
+            if not rules or rule_type not in _SETTABLE_RULE_TYPES:
                 continue
 
             for rule in rules:
@@ -480,11 +474,19 @@ async def async_bulk_update_rules(hass: HomeAssistant, coordinators: dict, call:
                                 rule_type,
                                 desired_state,
                             )
+                        else:
+                            failed_count += 1
                     except Exception as err:
+                        failed_count += 1
                         LOGGER.error("Failed to update rule %s: %s", rule_name, err)
 
         # Refresh after updates
         await coordinator.async_refresh()
+
+    if failed_count:
+        raise HomeAssistantError(
+            f"Failed to update {failed_count} of {failed_count + updated_count} rules matching '{name_filter}'"
+        )
 
     if updated_count == 0:
         LOGGER.warning("No rules found matching filter: %s", name_filter)
