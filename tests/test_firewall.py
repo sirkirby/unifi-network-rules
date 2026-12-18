@@ -299,7 +299,7 @@ async def test_legacy_firewall_invalid_object_without_zones_warns_once(api, requ
 async def test_add_legacy_firewall_rule(api, firewall_rule_data):
     """Test adding a legacy firewall rule."""
     # Mock the controller request method
-    api.controller.request = AsyncMock(return_value=firewall_rule_data)
+    api.controller.request = AsyncMock(return_value={"data": [firewall_rule_data]})
 
     # Mock create_api_request
     api.create_api_request = Mock(return_value="mock_request")

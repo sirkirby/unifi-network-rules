@@ -13,6 +13,7 @@ from ..models.static_route import StaticRoute, StaticRouteRequest
 
 # Import our custom extended models
 from ..models.traffic_route import TrafficRoute, TrafficRouteKillSwitchRequest
+from .api_base import created_item
 
 
 class RoutesMixin:
@@ -46,11 +47,9 @@ class RoutesMixin:
         try:
             # Using is_v2=True because this is a v2 API endpoint
             request = self.create_api_request("POST", API_PATH_TRAFFIC_ROUTES, data=route_data, is_v2=True)
-            response = await self.controller.request(request)
-
-            if response and "data" in response:
-                # Return a typed TrafficRoute object
-                return TrafficRoute(response["data"])
+            created = created_item(await self.controller.request(request))
+            if created:
+                return TrafficRoute(created)
             return None
         except Exception as err:
             LOGGER.error("Failed to add traffic route: %s", str(err))
@@ -189,6 +188,26 @@ class RoutesMixin:
         except Exception as err:
             LOGGER.error("Failed to get static routes: %s", str(err))
             return []
+
+    async def add_static_route(self, route_data: dict[str, Any]) -> StaticRoute | None:
+        """Add a new static route.
+
+        Args:
+            route_data: The route configuration, without an ID
+
+        Returns:
+            The created StaticRoute, or None if the route was not created
+        """
+        LOGGER.debug("Adding static route: %s", route_data.get("name", "unnamed"))
+        try:
+            created = created_item(await self.controller.request(StaticRouteRequest.create_add_request(route_data)))
+            if created:
+                return StaticRoute(created)
+            LOGGER.error("No route data returned after adding the static route")
+            return None
+        except Exception as err:
+            LOGGER.error("Failed to add static route: %s", str(err))
+            return None
 
     async def update_static_route(self, route: StaticRoute) -> bool:
         """Update a static route.

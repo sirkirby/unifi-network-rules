@@ -10,6 +10,7 @@ from ..const import (
     API_PATH_PORT_FORWARDS,
     LOGGER,
 )
+from .api_base import created_item
 
 
 class PortForwardMixin:
@@ -42,11 +43,9 @@ class PortForwardMixin:
         try:
             # Using the path constant from const.py
             request = self.create_api_request("POST", API_PATH_PORT_FORWARDS, data=forward_data)
-            response = await self.controller.request(request)
-
-            if response and "data" in response:
-                # Return a typed PortForward object
-                return PortForward(response["data"])
+            created = created_item(await self.controller.request(request))
+            if created:
+                return PortForward(created)
             return None
         except Exception as err:
             LOGGER.error("Failed to add port forward: %s", str(err))

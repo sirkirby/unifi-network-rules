@@ -10,6 +10,7 @@ from ..const import (
     LOGGER,
 )
 from ..models.qos_rule import QoSRule
+from .api_base import created_item
 
 
 class QoSMixin:
@@ -90,8 +91,10 @@ class QoSMixin:
                 # Extract data from response envelope if present
                 if isinstance(response, dict):
                     if "data" in response:
-                        response = response["data"]
-                        LOGGER.debug("Extracted data from response envelope")
+                        response = created_item(response)
+                        if response is None:
+                            LOGGER.error("No rule data returned after adding the QoS rule")
+                            return None
                     elif "meta" in response and response["meta"].get("rc") != "ok":
                         # Check for API error in meta
                         LOGGER.error("API error adding QoS rule: %s", response["meta"].get("msg"))
