@@ -23,16 +23,6 @@ class QoSRuleDestination:
             port_matching_type=data.get("port_matching_type", "ANY"),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary."""
-        result = {
-            "matching_target": self.matching_target,
-            "port_matching_type": self.port_matching_type,
-        }
-        if self.app_ids:
-            result["app_ids"] = self.app_ids
-        return result
-
 
 @dataclass
 class QoSRuleSource:
@@ -46,12 +36,6 @@ class QoSRuleSource:
         return cls(
             matching_target=data.get("matching_target", "ANY"),
         )
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary."""
-        return {
-            "matching_target": self.matching_target,
-        }
 
 
 @dataclass
@@ -70,14 +54,6 @@ class QoSRuleSchedule:
             repeat_on_days=data.get("repeat_on_days", []),
             time_all_day=data.get("time_all_day", False),
         )
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary."""
-        return {
-            "mode": self.mode,
-            "repeat_on_days": self.repeat_on_days or [],
-            "time_all_day": self.time_all_day,
-        }
 
 
 class QoSRule:
@@ -105,31 +81,9 @@ class QoSRule:
         return self._id
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert the QoS rule to a dictionary for API requests."""
-        result = {
-            "_id": self._id,
-            "enabled": self.enabled,
-            "name": self.name,
-            "objective": self.objective,
-            "index": self.index,
-            "download_burst": self.download_burst,
-            "upload_burst": self.upload_burst,
-            "destination": self.destination.to_dict(),
-            "source": self.source.to_dict(),
-            "schedule": self.schedule.to_dict(),
-        }
+        """Convert the QoS rule to a dictionary for API requests.
 
-        return result
-
-
-class QoSRuleBatchToggleRequest:
-    """Model for batch QoS rule toggle requests."""
-
-    def __init__(self, rule_ids: list[str], enabled: bool) -> None:
-        """Initialize the batch toggle request."""
-        self.rule_ids = rule_ids
-        self.enabled = enabled
-
-    def to_dict(self) -> list[dict[str, Any]]:
-        """Convert to API request payload."""
-        return [{"_id": rule_id, "enabled": self.enabled} for rule_id in self.rule_ids]
+        Built on the raw data because the API replaces the whole rule: a field left out here, such as a
+        client MAC or a rate limit, would be removed from the controller.
+        """
+        return {**self.raw, "enabled": self.enabled}
