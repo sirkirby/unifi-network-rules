@@ -124,7 +124,7 @@ class UDMAPI(
 
             # Attempt to refresh session
             LOGGER.info("Attempting to refresh authentication session")
-            success = await self.refresh_session(force=True)
+            success = await self.refresh_session()
 
             if success:
                 LOGGER.info("Successfully refreshed authentication session")
