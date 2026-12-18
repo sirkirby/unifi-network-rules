@@ -298,7 +298,7 @@ class UnifiTrafficRouteKillSwitch(UnifiRuleSwitch):
             toggle_func = self.coordinator.api.toggle_traffic_route_kill_switch
 
             # Queue the operation using the coordinator's queue method
-            future = await self.coordinator.api.queue_api_operation(toggle_func, rule)
+            future = await self.coordinator.api.queue_api_operation(toggle_func, rule, enable)
 
             async def handle_operation_complete(future):
                 """Handle the completion of the toggle operation."""
