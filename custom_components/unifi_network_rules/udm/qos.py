@@ -6,11 +6,10 @@ from typing import Any
 from ..const import (
     API_PATH_QOS_RULE_DETAIL,
     API_PATH_QOS_RULES,
-    API_PATH_QOS_RULES_BATCH,
     API_PATH_QOS_RULES_BATCH_DELETE,
     LOGGER,
 )
-from ..models.qos_rule import QoSRule, QoSRuleBatchToggleRequest
+from ..models.qos_rule import QoSRule
 
 
 class QoSMixin:
@@ -144,37 +143,42 @@ class QoSMixin:
         Returns:
             bool: True if the operation was successful, False otherwise
         """
-        LOGGER.debug("Setting QoS rule state")
-        try:
-            # Ensure we have a proper rule ID
-            rule_id = None
-
-            if isinstance(rule, QoSRule):
-                rule_id = rule.id
-            elif isinstance(rule, dict) and "_id" in rule:
-                rule_id = rule["_id"]
-            else:
-                LOGGER.error("Cannot determine rule ID from provided object: %s", type(rule))
-                return False
-
-            LOGGER.debug("Setting QoS rule %s to %s using batch API", rule_id, target_state)
-
-            # Create batch toggle request
-            batch_request = QoSRuleBatchToggleRequest([rule_id], target_state)
-
-            # Format API path
-            path = API_PATH_QOS_RULES_BATCH
-
-            # Using is_v2=True because this is a v2 API endpoint
-            request = self.create_api_request("PUT", path, data=batch_request.to_dict(), is_v2=True)
-
-            # Execute the API call
-            await self.controller.request(request)
-            LOGGER.debug("QoS rule %s set successfully to %s", rule_id, target_state)
-            return True
-        except Exception as err:
-            LOGGER.error("Failed to set QoS rule state: %s", str(err))
+        if isinstance(rule, QoSRule):
+            raw = rule.raw
+        elif isinstance(rule, dict) and "_id" in rule:
+            raw = rule
+        else:
+            LOGGER.error("Cannot determine rule ID from provided object: %s", type(rule))
             return False
+
+        # PUT /qos-rules/batch with only _id and enabled answers 2xx without applying the change on
+        # UniFi Network 11.1 (#187), so send the complete rule and read the state back.
+        updated_rule = QoSRule({**raw, "enabled": target_state})
+        LOGGER.debug("Setting QoS rule %s to %s", updated_rule.id, target_state)
+        if not await self.update_qos_rule(updated_rule):
+            return False
+        return await self._verify_qos_rule_state(updated_rule.id, target_state)
+
+    async def _verify_qos_rule_state(self, rule_id: str, target_state: bool) -> bool:
+        """Check that the controller applied a QoS rule state.
+
+        Args:
+            rule_id: ID of the QoS rule to check
+            target_state: The state the rule should have
+
+        Returns:
+            bool: False if the controller reports another state, True otherwise
+        """
+        current = next((rule for rule in await self.get_qos_rules() if rule.id == rule_id), None)
+        if current is None:
+            LOGGER.warning("QoS rule %s was updated but could not be read back to confirm it", rule_id)
+            return True
+        if current.enabled != target_state:
+            LOGGER.error(
+                "Controller accepted the update of QoS rule %s but still reports enabled=%s", rule_id, current.enabled
+            )
+            return False
+        return True
 
     async def remove_qos_rule(self, rule_id: str) -> bool:
         """Remove a QoS rule.
