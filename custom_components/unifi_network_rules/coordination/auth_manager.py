@@ -124,7 +124,7 @@ class CoordinatorAuthManager:
             if self._auth_failures < self._max_auth_failures:
                 LOGGER.info("Attempting to refresh authentication session")
                 try:
-                    await self.api.refresh_session(force=True)
+                    await self.api.refresh_session()
                     # If we succeeded in refreshing, notify components
                     async_dispatcher_send(self.hass, f"{DOMAIN}_auth_restored")
                     LOGGER.info("Successfully recovered from authentication failure")

@@ -236,112 +236,23 @@ class AuthenticationMixin:
         """Set a callback to be called on authentication failure."""
         self._auth_failure_callback = callback
 
-    async def refresh_session(self, force: bool = False) -> bool:
-        """Refresh the authentication session to prevent expiration.
+    @property
+    def session_age(self) -> float:
+        """Return the seconds since the last successful login."""
+        return time.time() - self._last_successful_login
 
-        Args:
-            force: Force refresh even if recently refreshed
+    async def refresh_session(self) -> bool:
+        """Renew the session by logging in again.
 
         Returns:
             bool: True if successful, False otherwise
         """
-        # Skip if we've refreshed recently (less than 5 minutes ago) unless forced
-        current_time = time.time()
-        min_refresh_interval = 300  # 5 minutes
-
-        if not force and hasattr(self, "_last_session_refresh"):
-            elapsed = current_time - self._last_session_refresh
-            if elapsed < min_refresh_interval:
-                LOGGER.debug(
-                    "Skipping session refresh as it was refreshed %d seconds ago (interval: %d)",
-                    elapsed,
-                    min_refresh_interval,
-                )
-                return True
-
         LOGGER.info("Refreshing authentication session")
-
-        # Save existing path configuration before refresh
-        original_base_path = getattr(self.controller, "_base_path", "")
-        original_site_path = getattr(self.controller, "_site_path", "")
-
-        # Log current path configuration
-        LOGGER.debug("Current path config before refresh - base: %s, site: %s", original_base_path, original_site_path)
-
         try:
-            # Check for session token using a more compatible approach
-            # Instead of relying on is_logged_in attribute which doesn't exist in some versions
-            has_session = (
-                hasattr(self.controller, "session")
-                and getattr(self.controller, "session", None) is not None
-                and getattr(self.controller, "headers", {}).get("Cookie") is not None
-            )
-
-            if not has_session:
-                LOGGER.debug("No valid session token, performing full login")
-                login_success = await self._try_login()
-
-                # After login, ensure proxy prefix is in base path
-                self._ensure_proxy_prefix_in_path()
-
-                return login_success
-
-            # For a refresh, we'll use a special endpoint that keeps the session alive
-            LOGGER.debug("Attempting to refresh existing session")
-
-            # Different controllers use different methods to refresh a session
-            # Check if there's a refresh endpoint available
-            refresh_endpoint = "api/auth/refresh"
-
-            # Create the refresh request - without payload for refresh requests
-            req = self._create_api_request("POST", refresh_endpoint, None)
-
-            # Make the request
-            async with asyncio.timeout(10):
-                resp = await self.controller.request(req)
-
-            if resp.status == 200:
-                LOGGER.info("Session refresh successful")
-                self._last_session_refresh = current_time
-
-                # Ensure the proxy prefix is in base path
-                self._ensure_proxy_prefix_in_path()
-
-                return True
-            else:
-                # If refresh fails, try a full login
-                LOGGER.warning("Session refresh failed (status %d), falling back to full login", resp.status)
-                login_success = await self._try_login()
-
-                # After login, ensure proxy prefix is in base path
-                self._ensure_proxy_prefix_in_path()
-
-                return login_success
-
+            return await self._try_login()
         except Exception as err:
-            LOGGER.error("Error refreshing session: %s", err)
-
-            # Restore original paths if needed
-            if original_base_path != getattr(self.controller, "_base_path", ""):
-                LOGGER.debug("Restoring original base path: %s", original_base_path)
-                self.controller._base_path = original_base_path
-
-            if original_site_path != getattr(self.controller, "_site_path", ""):
-                LOGGER.debug("Restoring original site path: %s", original_site_path)
-                self.controller._site_path = original_site_path
-
-            # Try full login if refresh fails
-            try:
-                LOGGER.warning("Session refresh failed, attempting full login")
-                login_success = await self._try_login()
-
-                # After login, ensure proxy prefix is in base path
-                self._ensure_proxy_prefix_in_path()
-
-                return login_success
-            except Exception as login_err:
-                LOGGER.error("Full login failed after session refresh error: %s", login_err)
-                return False
+            LOGGER.error("Failed to refresh session: %s", err)
+            return False
 
     def _ensure_proxy_prefix_in_path(self) -> None:
         """Ensure the proxy prefix is in the base path."""

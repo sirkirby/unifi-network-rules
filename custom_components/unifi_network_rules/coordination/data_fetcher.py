@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..const import LOGGER
+from ..constants.integration import SESSION_REFRESH_INTERVAL_SECONDS
 from ..models.port_profile import PortProfile
 
 if TYPE_CHECKING:
@@ -271,22 +272,16 @@ class CoordinatorDataFetcher:
         return []
 
     async def _refresh_session_if_needed(self) -> None:
-        """Proactively refresh session to prevent 403 errors."""
-        refresh_interval = 300  # seconds
-        current_time = asyncio.get_event_loop().time()
-        last_refresh = getattr(self.coordinator, "_last_session_refresh", 0)
+        """Log in again before the session gets old.
 
-        if current_time - last_refresh > refresh_interval:
-            LOGGER.debug("Proactively refreshing session")
-            try:
-                refresh_success = await self.api.refresh_session()
-                if refresh_success:
-                    self.coordinator._last_session_refresh = current_time
-                    LOGGER.debug("Session refresh successful")
-                else:
-                    LOGGER.warning("Session refresh skipped or failed, continuing with update")
-            except Exception as refresh_err:
-                LOGGER.warning("Failed to refresh session: %s", str(refresh_err))
+        Expired sessions are also renewed when a request answers 401, but most API getters turn errors into
+        an empty list, so an expired session should stay the exception.
+        """
+        if self.api.session_age < SESSION_REFRESH_INTERVAL_SECONDS:
+            return
+
+        if not await self.api.refresh_session():
+            LOGGER.warning("Session refresh failed, continuing with update")
 
     async def _is_rate_limited(self) -> bool:
         """Check if API is currently rate limited."""
