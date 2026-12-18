@@ -10,6 +10,7 @@ from ..const import (
     LOGGER,
 )
 from ..models.vpn_config import VPNConfig
+from .api_base import created_item
 
 
 class VPNMixin:
@@ -130,15 +131,15 @@ class VPNMixin:
 
             # Create and execute the API request using the wrapper method
             request = self.create_api_request("POST", API_PATH_NETWORK_CONF, data=config_data)
-            response = await self.controller.request(request)
+            created = created_item(await self.controller.request(request))
 
-            if not response or "data" not in response:
+            if not created:
                 LOGGER.error("Failed to add VPN %s", config_data["purpose"])
                 return None
 
             # Return the newly created VPN config as a typed object
             LOGGER.info("Successfully added VPN %s", config_data["purpose"])
-            return VPNConfig(response["data"])
+            return VPNConfig(created)
 
         except Exception as err:
             LOGGER.error("Error adding VPN %s: %s", config_data.get("purpose", "configuration"), err)

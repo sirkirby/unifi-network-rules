@@ -8,6 +8,7 @@ from aiounifi.models.firewall_policy import FirewallPolicy, FirewallPolicyListRe
 from ..const import (
     API_PATH_FIREWALL_POLICIES,
     API_PATH_FIREWALL_POLICIES_BATCH_DELETE,
+    API_PATH_LEGACY_FIREWALL_RULE_CREATE,
     API_PATH_LEGACY_FIREWALL_RULE_DETAIL,
     API_PATH_LEGACY_FIREWALL_RULES,
     LOGGER,
@@ -15,6 +16,7 @@ from ..const import (
 
 # Import our custom FirewallRule model for legacy firewall rules
 from ..models.firewall_rule import FirewallRule
+from .api_base import created_item
 
 
 class FirewallMixin:
@@ -220,14 +222,10 @@ class FirewallMixin:
         """Add a new legacy firewall rule."""
         LOGGER.debug("Adding legacy firewall rule: %s", rule_data.get("name", "unnamed"))
         try:
-            # Using the correct path constant
-            request = self.create_api_request("POST", API_PATH_LEGACY_FIREWALL_RULES, data=rule_data)
-            response = await self.controller.request(request)
-
-            if response and isinstance(response, dict):
-                # Convert to FirewallRule object using the model's static method
-                typed_data = FirewallRule.ensure_complete_data(response)
-                return FirewallRule(typed_data)
+            request = self.create_api_request("POST", API_PATH_LEGACY_FIREWALL_RULE_CREATE, data=rule_data)
+            created = created_item(await self.controller.request(request))
+            if created:
+                return FirewallRule(FirewallRule.ensure_complete_data(created))
             return None
         except Exception as err:
             LOGGER.error("Failed to add legacy firewall rule: %s", str(err))
@@ -258,6 +256,25 @@ class FirewallMixin:
             return True
         except Exception as err:
             LOGGER.error("Failed to update legacy firewall rule: %s", str(err))
+            return False
+
+    async def remove_legacy_firewall_rule(self, rule_id: str) -> bool:
+        """Remove a legacy firewall rule.
+
+        Args:
+            rule_id: The ID of the rule to remove
+
+        Returns:
+            bool: True if the removal was successful, False otherwise
+        """
+        LOGGER.debug("Removing legacy firewall rule %s", rule_id)
+        try:
+            path = API_PATH_LEGACY_FIREWALL_RULE_DETAIL.format(rule_id=rule_id)
+            await self.controller.request(self.create_api_request("DELETE", path))
+            LOGGER.debug("Legacy firewall rule %s removed successfully", rule_id)
+            return True
+        except Exception as err:
+            LOGGER.error("Failed to remove legacy firewall rule: %s", str(err))
             return False
 
     async def toggle_legacy_firewall_rule(self, rule: Any, target_state: bool) -> bool:

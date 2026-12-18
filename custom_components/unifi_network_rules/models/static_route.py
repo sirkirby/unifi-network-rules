@@ -117,6 +117,11 @@ class StaticRouteRequest(ApiRequest):
         )
 
     @classmethod
+    def create_add_request(cls, route_data: dict[str, Any]) -> StaticRouteRequest:
+        """Create POST request to add a static route."""
+        return cls(method="post", path="/rest/routing", data=route_data)
+
+    @classmethod
     def create_update_request(cls, route: StaticRoute) -> StaticRouteRequest:
         """Create PUT request to update a static route."""
         return cls(

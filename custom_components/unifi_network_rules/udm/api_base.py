@@ -1,5 +1,7 @@
 """Base API module for UniFi Dream Machine."""
 
+from typing import Any
+
 from homeassistant.exceptions import HomeAssistantError
 
 from ..const import DEFAULT_SITE, LOGGER
@@ -16,6 +18,21 @@ class CannotConnect(UnifiNetworkRulesError):
 
 class InvalidAuth(UnifiNetworkRulesError):
     """Exception for authentication errors."""
+
+
+def created_item(response: Any) -> dict[str, Any] | None:
+    """Return the created object from the response to a create request.
+
+    Args:
+        response: The controller's response, which holds the object alone or as the first item of a list
+
+    Returns:
+        The created object, or None if the response has none
+    """
+    data = response.get("data") if isinstance(response, dict) else None
+    if isinstance(data, list):
+        data = data[0] if data else None
+    return data if isinstance(data, dict) and data else None
 
 
 class UDMAPI:

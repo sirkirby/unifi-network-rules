@@ -10,6 +10,7 @@ from ..const import (
     API_PATH_LEGACY_TRAFFIC_RULES,
     LOGGER,
 )
+from .api_base import created_item
 
 
 class TrafficMixin:
@@ -42,11 +43,9 @@ class TrafficMixin:
         try:
             # Using is_v2=True because this is a v2 API endpoint
             request = self.create_api_request("POST", API_PATH_LEGACY_TRAFFIC_RULES, data=rule_data, is_v2=True)
-            response = await self.controller.request(request)
-
-            if response and "data" in response:
-                # Return a typed TrafficRule object
-                return TrafficRule(response["data"])
+            created = created_item(await self.controller.request(request))
+            if created:
+                return TrafficRule(created)
             return None
         except Exception as err:
             LOGGER.error("Failed to add traffic rule: %s", str(err))
