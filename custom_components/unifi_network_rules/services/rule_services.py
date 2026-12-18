@@ -85,7 +85,7 @@ _SET_STATE_METHODS = {
 _SETTABLE_RULE_TYPES = {*_SET_STATE_METHODS, "port_profiles", "networks"}
 
 
-async def _run_queued(api: Any, operation: Callable[..., Awaitable[Any]], *args: Any) -> bool:
+async def run_queued(api: Any, operation: Callable[..., Awaitable[Any]], *args: Any) -> bool:
     """Queue an API operation and wait for its outcome.
 
     queue_api_operation returns a future, which is truthy whatever the outcome, so it has to be awaited.
@@ -112,17 +112,17 @@ async def _set_rule_state(api: Any, rule_type: str, rule_obj: Any, enabled: bool
             network_obj.raw["enabled"] = enabled
             return await api.update_network(network_obj)
 
-        return await _run_queued(api, network_toggle_wrapper, rule_obj)
+        return await run_queued(api, network_toggle_wrapper, rule_obj)
 
     if rule_type == "port_profiles":
         # No preferred native network: the API picks a default when enabling needs one
-        return await _run_queued(api, api.toggle_port_profile, rule_obj, None, enabled)
+        return await run_queued(api, api.toggle_port_profile, rule_obj, None, enabled)
 
     method = _SET_STATE_METHODS.get(rule_type)
     if method is None:
         LOGGER.error("Rule type %s cannot be enabled or disabled", rule_type)
         return False
-    return await _run_queued(api, getattr(api, method), rule_obj, enabled)
+    return await run_queued(api, getattr(api, method), rule_obj, enabled)
 
 
 async def async_toggle_rule(hass: HomeAssistant, coordinators: dict, call: ServiceCall) -> None:
@@ -298,23 +298,23 @@ async def async_delete_rule(hass: HomeAssistant, coordinators: dict, call: Servi
     async def delete_rule(api, rule_type, rule_id):
         """Delete a rule by its type."""
         if rule_type == "firewall_policies":
-            return await _run_queued(api, api.remove_firewall_policy, rule_id)
+            return await run_queued(api, api.remove_firewall_policy, rule_id)
         elif rule_type == "traffic_rules":
-            return await _run_queued(api, api.remove_traffic_rule, rule_id)
+            return await run_queued(api, api.remove_traffic_rule, rule_id)
         elif rule_type == "port_forwards":
-            return await _run_queued(api, api.remove_port_forward, rule_id)
+            return await run_queued(api, api.remove_port_forward, rule_id)
         elif rule_type == "traffic_routes":
-            return await _run_queued(api, api.remove_traffic_route, rule_id)
+            return await run_queued(api, api.remove_traffic_route, rule_id)
         elif rule_type == "legacy_firewall_rules":
-            return await _run_queued(api, api.remove_legacy_firewall_rule, rule_id)
+            return await run_queued(api, api.remove_legacy_firewall_rule, rule_id)
         elif rule_type == "qos_rules":
-            return await _run_queued(api, api.remove_qos_rule, rule_id)
+            return await run_queued(api, api.remove_qos_rule, rule_id)
         elif rule_type in ["vpn_clients", "vpn_servers"]:
-            return await _run_queued(api, api.remove_vpn_config, rule_id)
+            return await run_queued(api, api.remove_vpn_config, rule_id)
         elif rule_type == "port_profiles":
-            return await _run_queued(api, api.remove_port_profile, rule_id)
+            return await run_queued(api, api.remove_port_profile, rule_id)
         elif rule_type == "oon_policies":
-            return await _run_queued(api, api.remove_oon_policy, rule_id)
+            return await run_queued(api, api.remove_oon_policy, rule_id)
         # Note: Networks and devices are not supported for deletion via this service
         # Networks are infrastructure components and devices are physical hardware
         return False
