@@ -8,7 +8,6 @@ from aiounifi.models.firewall_policy import FirewallPolicy, FirewallPolicyListRe
 from ..const import (
     API_PATH_FIREWALL_POLICIES,
     API_PATH_FIREWALL_POLICIES_BATCH_DELETE,
-    API_PATH_LEGACY_FIREWALL_RULE_CREATE,
     API_PATH_LEGACY_FIREWALL_RULE_DETAIL,
     API_PATH_LEGACY_FIREWALL_RULES,
     LOGGER,
@@ -152,77 +151,58 @@ class FirewallMixin:
             return False
 
     async def get_legacy_firewall_rules(self) -> list[FirewallRule]:
-        """Get all legacy firewall rules and return as typed FirewallRule objects."""
-        try:
-            # Using the correct path constant from const.py
-            request = self.create_api_request("GET", API_PATH_LEGACY_FIREWALL_RULES)
+        """Get the legacy firewall rules, or none on a site that uses the zone-based firewall.
 
-            # Create a request to the legacy endpoint
+        A site that moved to the zone-based firewall no longer applies legacy rules
+        the controller may still hold, so those are left out.
+        """
+        try:
+            request = self.create_api_request("GET", API_PATH_LEGACY_FIREWALL_RULES)
             response = await self.controller.request(request)
 
-            if response and "data" in response:
-                if (
-                    "meta" in response
-                    and response["meta"].get("rc") == "error"
-                    and response["meta"].get("msg") == "api.err.InvalidObject"
-                ):
-                    await self._log_legacy_firewall_unavailable()
-                    return []
+            meta = (response or {}).get("meta", {})
+            if meta.get("rc") == "error":
+                raise ValueError(meta.get("msg", "unknown error"))
 
-                # Convert raw dictionary data to FirewallRule objects - use model's static method
-                rule_objects = []
-                for rule_data in response["data"]:
-                    # Use the FirewallRule's static method to ensure complete data
-                    typed_data = FirewallRule.ensure_complete_data(rule_data)
-                    rule_objects.append(FirewallRule(typed_data))
-
-                return rule_objects
-            return []
-        except Exception as err:
-            # Convert error to string for checking
-            err_str = str(err)
-
-            # Check if this is the "api.err.InvalidObject" error
-            if "api.err.InvalidObject" in err_str:
-                await self._log_legacy_firewall_unavailable()
+            rules = [FirewallRule(FirewallRule.ensure_complete_data(rule)) for rule in (response or {}).get("data", [])]
+            if rules and await self._is_zone_based_site():
+                LOGGER.debug("Ignoring %d legacy firewall rules: the site uses the zone-based firewall", len(rules))
                 return []
-
-            # Log other errors
-            LOGGER.error("Get legacy firewall rules failed: %s", err_str)
+            return rules
+        except Exception as err:
+            if "api.err.InvalidObject" in str(err):
+                await self._log_legacy_firewall_unavailable()
+            else:
+                LOGGER.error("Get legacy firewall rules failed: %s", err)
             return []
+
+    async def _is_zone_based_site(self) -> bool:
+        """Return whether the site has firewall zones.
+
+        Only a positive answer is kept, because a failed zone read also returns no zones.
+        """
+        if not self._zone_based_site:
+            self._zone_based_site = bool(await self.get_firewall_zones())
+        return self._zone_based_site
 
     async def _log_legacy_firewall_unavailable(self) -> None:
-        """Explain why the legacy firewall rules endpoint returned api.err.InvalidObject.
+        """Warn once when the controller rejects the legacy firewall request on a site without zones."""
+        if self._legacy_firewall_warned or await self._is_zone_based_site():
+            LOGGER.debug("Legacy firewall rules not available (api.err.InvalidObject)")
+            return
 
-        The controller answers both zone-based sites and accounts that cannot read
-        legacy rules (such as invited, non-owner admins) with this error, so the
-        presence of firewall zones decides which one applies. The verdict is cached
-        so the zone lookup and warning happen once per API instance.
-        """
-        if self._legacy_firewall_unavailable_reason is None:
-            zones = await self.get_firewall_zones()
-            if zones:
-                self._legacy_firewall_unavailable_reason = "zone_based"
-            else:
-                self._legacy_firewall_unavailable_reason = "access_denied"
-                LOGGER.warning(
-                    "Legacy firewall rules endpoint returned api.err.InvalidObject, but no firewall zones were "
-                    "found, so this site appears to use legacy firewall rules. The configured UniFi account may "
-                    "not be allowed to read them (seen with invited, non-owner admin accounts). Legacy firewall "
-                    "rule switches will be unavailable; use the site owner account to manage them."
-                )
-                return
-
-        if self._legacy_firewall_unavailable_reason == "zone_based":
-            LOGGER.debug("Legacy firewall rules not available - controller uses zone-based firewall")
-        else:
-            LOGGER.debug("Legacy firewall rules not readable by this account (api.err.InvalidObject)")
+        self._legacy_firewall_warned = True
+        LOGGER.warning(
+            "The controller rejected the request for legacy firewall rules (api.err.InvalidObject), and no firewall "
+            "zones were found. Legacy firewall rule switches will be unavailable. If this site has legacy firewall "
+            "rules, check that the configured UniFi account can manage them"
+        )
 
     async def add_legacy_firewall_rule(self, rule_data: dict[str, Any]) -> FirewallRule | None:
         """Add a new legacy firewall rule."""
         LOGGER.debug("Adding legacy firewall rule: %s", rule_data.get("name", "unnamed"))
         try:
-            request = self.create_api_request("POST", API_PATH_LEGACY_FIREWALL_RULE_CREATE, data=rule_data)
+            request = self.create_api_request("POST", API_PATH_LEGACY_FIREWALL_RULES, data=rule_data)
             created = created_item(await self.controller.request(request))
             if created:
                 return FirewallRule(FirewallRule.ensure_complete_data(created))

@@ -59,9 +59,7 @@ API_PATH_FIREWALL_POLICIES_BATCH_DELETE: Final = "/firewall-policies/batch-delet
 API_PATH_FIREWALL_POLICIES_BATCH_UPDATE: Final = "/firewall-policies/batch"
 API_PATH_LEGACY_TRAFFIC_RULES: Final = "/trafficrules"
 API_PATH_LEGACY_TRAFFIC_RULE_DETAIL: Final = "/trafficrules/{rule_id}"
-# Reads stay on /firewallrule: the api.err.InvalidObject handling in udm/firewall.py depends on its responses.
-API_PATH_LEGACY_FIREWALL_RULES: Final = "/firewallrule"
-API_PATH_LEGACY_FIREWALL_RULE_CREATE: Final = "/rest/firewallrule"
+API_PATH_LEGACY_FIREWALL_RULES: Final = "/rest/firewallrule"
 API_PATH_LEGACY_FIREWALL_RULE_DETAIL: Final = "/rest/firewallrule/{rule_id}"
 API_PATH_TRAFFIC_ROUTES: Final = "/trafficroutes"
 API_PATH_TRAFFIC_ROUTE_DETAIL: Final = "/trafficroutes/{route_id}"
