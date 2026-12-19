@@ -87,7 +87,8 @@ async def test_v1_write_paths(api, method, argument, expected):
     assert api.controller.requests == [expected]
 
 
-async def test_legacy_firewall_read_path_is_unchanged(api):
-    await api.get_legacy_firewall_rules()
+async def test_legacy_firewall_read_path(api):
+    api.controller.returns_data = False
 
-    assert api.controller.requests == [("GET", f"{V1}/firewallrule")]
+    assert await api.get_legacy_firewall_rules() == []
+    assert api.controller.requests == [("GET", f"{V1}/rest/firewallrule")]

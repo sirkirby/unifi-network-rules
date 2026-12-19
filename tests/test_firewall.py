@@ -225,6 +225,7 @@ async def test_get_legacy_firewall_rules(api, firewall_rule_data):
 
     # Mock the create_api_request method
     api.create_api_request = Mock(return_value="mock_request")
+    api.get_firewall_zones = AsyncMock(return_value=[])
 
     # Call the method
     rules = await api.get_legacy_firewall_rules()
@@ -280,7 +281,7 @@ async def test_legacy_firewall_invalid_object_on_zone_based_site_is_quiet(api, r
     ids=["error_response", "raised_error"],
 )
 async def test_legacy_firewall_invalid_object_without_zones_warns_once(api, request_mock, caplog):
-    """InvalidObject on a legacy site points at account permissions and warns once."""
+    """InvalidObject on a site without zones warns once."""
     api.controller.request = request_mock
     api.create_api_request = Mock(return_value="mock_request")
     api.get_firewall_zones = AsyncMock(return_value=[])
@@ -289,10 +290,40 @@ async def test_legacy_firewall_invalid_object_without_zones_warns_once(api, requ
         assert await api.get_legacy_firewall_rules() == []
         assert await api.get_legacy_firewall_rules() == []
 
-    api.get_firewall_zones.assert_awaited_once()
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert "non-owner" in warnings[0].getMessage()
+    assert "legacy firewall rules" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_legacy_firewall_rules_left_over_on_zone_based_site_are_ignored(api, firewall_rule_data):
+    """Leftover legacy rules stay hidden, even when a later zone read fails."""
+    api.controller.request = AsyncMock(return_value={"data": [firewall_rule_data]})
+    api.get_firewall_zones = AsyncMock(side_effect=[[Mock()], []])
+
+    assert await api.get_legacy_firewall_rules() == []
+    assert await api.get_legacy_firewall_rules() == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_firewall_rules_are_hidden_once_a_failed_zone_read_recovers(api, firewall_rule_data):
+    """An empty zone read is not remembered, since a failed read looks the same."""
+    api.controller.request = AsyncMock(return_value={"data": [firewall_rule_data]})
+    api.get_firewall_zones = AsyncMock(side_effect=[[], [Mock()]])
+
+    assert len(await api.get_legacy_firewall_rules()) == 1
+    assert await api.get_legacy_firewall_rules() == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_firewall_read_failure_is_logged_as_an_error(api, caplog):
+    """Other controller errors are not mistaken for a missing firewall type."""
+    api.controller.request = AsyncMock(
+        return_value={"meta": {"rc": "error", "msg": "api.err.NoPermission"}, "data": []}
+    )
+
+    assert await api.get_legacy_firewall_rules() == []
+    assert "api.err.NoPermission" in caplog.text
 
 
 @pytest.mark.asyncio

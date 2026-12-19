@@ -68,7 +68,8 @@ class UDMAPI:
         self._config = None  # Store config for delayed controller creation
         self._capabilities = None  # Store capabilities
         self._ws_message_handler = None
-        self._legacy_firewall_unavailable_reason: str | None = None
+        self._zone_based_site = False
+        self._legacy_firewall_warned = False
 
         # Rate limiting protection
         self._rate_limited = False
