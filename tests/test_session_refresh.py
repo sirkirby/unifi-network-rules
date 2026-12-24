@@ -8,6 +8,7 @@ import pytest
 from aiounifi.controller import Controller
 from aiounifi.models.configuration import Configuration
 
+from custom_components.unifi_network_rules.constants.config import CONF_SESSION_REFRESH_INTERVAL
 from custom_components.unifi_network_rules.constants.integration import SESSION_REFRESH_INTERVAL_SECONDS
 from custom_components.unifi_network_rules.coordination.data_fetcher import CoordinatorDataFetcher
 from custom_components.unifi_network_rules.udm.api import UDMAPI
@@ -65,3 +66,45 @@ async def test_refresh_session_reports_failure_after_one_attempt(api):
     assert await api.refresh_session() is False
 
     api.controller.login.assert_awaited_once()
+
+
+async def poll_with_options(api: UDMAPI, options: dict) -> None:
+    """Do the session check of one polling cycle with a config entry carrying options."""
+    entry = SimpleNamespace(options=options)
+    coordinator = SimpleNamespace(config_entry=entry)
+    await CoordinatorDataFetcher(api, None, coordinator)._refresh_session_if_needed()
+
+
+async def test_options_interval_overrides_default(api):
+    """The configured session refresh interval supersedes the built-in default."""
+    age_session(api, 120)
+
+    await poll_with_options(api, {CONF_SESSION_REFRESH_INTERVAL: 60})
+    await poll_with_options(api, {CONF_SESSION_REFRESH_INTERVAL: 60})
+
+    api.controller.login.assert_awaited_once()
+
+
+async def test_options_interval_above_default_postpones_login(api):
+    age_session(api, SESSION_REFRESH_INTERVAL_SECONDS + 1)
+
+    await poll_with_options(api, {CONF_SESSION_REFRESH_INTERVAL: 86400})
+
+    api.controller.login.assert_not_awaited()
+
+
+async def test_options_zero_disables_proactive_refresh(api):
+    """A session interval of 0 falls back to the 401 retry path, never a proactive login."""
+    age_session(api, SESSION_REFRESH_INTERVAL_SECONDS + 1)
+
+    await poll_with_options(api, {CONF_SESSION_REFRESH_INTERVAL: 0})
+
+    api.controller.login.assert_not_awaited()
+
+
+async def test_options_missing_key_uses_default(api):
+    age_session(api, SESSION_REFRESH_INTERVAL_SECONDS - 60)
+
+    await poll_with_options(api, {})
+
+    api.controller.login.assert_not_awaited()

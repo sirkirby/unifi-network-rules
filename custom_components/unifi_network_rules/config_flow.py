@@ -18,6 +18,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 
 from .const import (
+    CONF_SESSION_REFRESH_INTERVAL,
     CONF_SITE,
     CONF_SMART_POLLING_ACTIVE_INTERVAL,
     CONF_SMART_POLLING_ACTIVITY_TIMEOUT,
@@ -162,6 +163,11 @@ class UnifiNetworkRulesOptionsFlowHandler(config_entries.OptionsFlow):
                     default=options.get(CONF_SMART_POLLING_OPTIMISTIC_TIMEOUT, 15),
                     description="Maximum optimistic state duration (seconds)",
                 ): vol.All(int, vol.Range(min=10, max=60)),
+                vol.Optional(
+                    CONF_SESSION_REFRESH_INTERVAL,
+                    default=options.get(CONF_SESSION_REFRESH_INTERVAL, 3600),
+                    description="Session refresh interval (seconds; 0 disables proactive refresh)",
+                ): vol.All(int, vol.Range(min=0, max=86400)),
             }
         )
 
