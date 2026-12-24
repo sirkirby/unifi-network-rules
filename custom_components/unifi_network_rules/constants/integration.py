@@ -28,7 +28,11 @@ MAX_FAILED_ATTEMPTS: Final = 5
 
 # Rate limiting and delays
 MIN_REQUEST_INTERVAL: Final = 2.0
-SESSION_REFRESH_INTERVAL_SECONDS: Final = 3600
+# 0 disables the proactive session refresh; the session is then renewed only
+# when a request answers 401/403. Proactive hourly logins generate an
+# "Admin Accessed Console" notification on older UniFi controllers that
+# cannot be filtered per user.
+SESSION_REFRESH_INTERVAL_SECONDS: Final = 0
 STATE_VERIFICATION_SLEEP_SECONDS: Final = 2
 SWITCH_DELAYED_VERIFICATION_SLEEP_SECONDS: Final = 20
 # Must be > SWITCH_DELAYED_VERIFICATION_SLEEP_SECONDS + typical API response time

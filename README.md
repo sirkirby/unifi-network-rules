@@ -99,7 +99,29 @@ These options configure the intelligent polling system that provides near real-t
 
 **Optimistic Timeout** (default: 15 seconds): Maximum time to show optimistic state updates in the UI before requiring confirmation from the UniFi controller. This provides instant feedback while ensuring accuracy.
 
+**Session Refresh Interval** (default: 0 seconds, i.e. disabled): How often (in seconds) the integration proactively logs in again to renew its UniFi session, before the session actually expires. Only needed when a session expires silently; with the default of 0 the session is renewed on demand, when a request answers 401/403.
+
 > **💡 Tip**: The default values work well for most setups. Only adjust these if you need faster response times (lower values) or want to reduce API load (higher values). The smart polling system automatically adapts based on activity levels.
+
+### Session Refresh Interval
+
+By default the integration does **not** log in proactively. It keeps one session alive and, if that session ever expires, logs in again when the controller answers 401/403 (an expired session, not an error the user has to fix).
+
+Each proactive login is a full `POST /api/auth/login`, which the UniFi controller records as an admin console access. Many controllers then send an **"Admin Accessed Console"** push notification to the UniFi app — one for every login. With the integration logging in on a timer, that means a steady stream of notifications, even though nobody is actually touching the console.
+
+#### When to change this setting
+
+You normally leave this at **0** — nothing needs to be done.
+
+Consider raising it only if you see these symptoms, which point at a session that expires without the controller answering 401/403:
+
+- The integration starts returning empty rule lists or "no valid rule data" warnings after the controller has been running for a while, until Home Assistant or the integration is reloaded.
+- Rule changes in the UniFi console stop showing up in Home Assistant, again until you reload.
+- Your controller logs show repeated `401`/`403` responses followed by a login, rather than one login per session.
+
+If that happens, set an interval (in seconds) shorter than the controller's session lifetime — for example `3600` for an hourly refresh — so the session is renewed before it expires. Start high and lower it only if the problem persists.
+
+> **⚠️ Note**: Any non-zero value causes a login per interval. On controllers that send an "Admin Accessed Console" notification for admin logins — and offer no way to exclude a single user from it — you will see that notification on every refresh. If that is the only reason you are here, leave the setting at **0**.
 
 ## Services
 

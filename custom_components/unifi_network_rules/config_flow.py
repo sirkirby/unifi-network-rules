@@ -165,7 +165,7 @@ class UnifiNetworkRulesOptionsFlowHandler(config_entries.OptionsFlow):
                 ): vol.All(int, vol.Range(min=10, max=60)),
                 vol.Optional(
                     CONF_SESSION_REFRESH_INTERVAL,
-                    default=options.get(CONF_SESSION_REFRESH_INTERVAL, 3600),
+                    default=options.get(CONF_SESSION_REFRESH_INTERVAL, 0),
                     description="Session refresh interval (seconds; 0 disables proactive refresh)",
                 ): vol.All(int, vol.Range(min=0, max=86400)),
             }

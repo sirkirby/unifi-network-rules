@@ -276,13 +276,15 @@ class CoordinatorDataFetcher:
         """Log in again before the session gets old.
 
         The interval is configurable via the options flow
-        (``session_refresh_interval``). A value of 0 disables the proactive
-        refresh entirely; expired sessions are then renewed only when a
-        request answers 401/403.
+        (``session_refresh_interval``) and defaults to 0, which disables the
+        proactive refresh entirely. Expired sessions are then renewed only
+        when a request answers 401/403.
 
-        Expired sessions are also renewed when a request answers 401, but most
-        API getters turn errors into an empty list, so an expired session
-        should stay the exception.
+        A proactive login is a full ``POST /api/auth/login``, which the UniFi
+        controller records as an admin console access. On controllers that
+        cannot filter that notification per user, an hourly login produces a
+        continuous stream of "Admin Accessed Console" push notifications, so
+        it is opt-in rather than the default.
         """
         interval = SESSION_REFRESH_INTERVAL_SECONDS
         config_entry = getattr(self.coordinator, "config_entry", None)
