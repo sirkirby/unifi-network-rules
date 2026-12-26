@@ -21,6 +21,9 @@ CONF_SMART_POLLING_ACTIVITY_TIMEOUT: Final = "activity_timeout"
 CONF_SMART_POLLING_DEBOUNCE_SECONDS: Final = "debounce_seconds"
 CONF_SMART_POLLING_OPTIMISTIC_TIMEOUT: Final = "optimistic_timeout"
 
+# Session refresh configuration option (seconds; 0 disables proactive refresh)
+CONF_SESSION_REFRESH_INTERVAL: Final = "session_refresh_interval"
+
 # Config entry keys
 CONF_SITE_ID: Final = "site_id"
 CONF_MAX_RETRIES: Final = "max_retries"

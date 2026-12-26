@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..const import LOGGER
+from ..constants.config import CONF_SESSION_REFRESH_INTERVAL
 from ..constants.integration import SESSION_REFRESH_INTERVAL_SECONDS
 from ..models.port_profile import PortProfile
 
@@ -274,10 +275,25 @@ class CoordinatorDataFetcher:
     async def _refresh_session_if_needed(self) -> None:
         """Log in again before the session gets old.
 
-        Expired sessions are also renewed when a request answers 401, but most API getters turn errors into
-        an empty list, so an expired session should stay the exception.
+        The interval is configurable via the options flow
+        (``session_refresh_interval``) and defaults to 0, which disables the
+        proactive refresh entirely. Expired sessions are then renewed only
+        when a request answers 401/403.
+
+        A proactive login is a full ``POST /api/auth/login``, which the UniFi
+        controller records as an admin console access. On controllers that
+        cannot filter that notification per user, an hourly login produces a
+        continuous stream of "Admin Accessed Console" push notifications, so
+        it is opt-in rather than the default.
         """
-        if self.api.session_age < SESSION_REFRESH_INTERVAL_SECONDS:
+        interval = SESSION_REFRESH_INTERVAL_SECONDS
+        config_entry = getattr(self.coordinator, "config_entry", None)
+        if config_entry is not None:
+            interval = config_entry.options.get(CONF_SESSION_REFRESH_INTERVAL, SESSION_REFRESH_INTERVAL_SECONDS)
+            if interval is None:
+                interval = SESSION_REFRESH_INTERVAL_SECONDS
+
+        if interval <= 0 or self.api.session_age < interval:
             return
 
         if not await self.api.refresh_session():
