@@ -61,7 +61,7 @@ class CoordinatorEntityManager:
         )
 
         if not self.coordinator.async_add_entities_callback:
-            LOGGER.warning("Cannot add entities: callback not set (this is normal during initial setup)")
+            LOGGER.warning("Cannot add entities: callback not set")
             return
 
         # Import entity classes dynamically to avoid circular imports

@@ -288,8 +288,13 @@ class UnifiRuleUpdateCoordinator(DataUpdateCoordinator):
                     # Check for deleted entities
                     self.entity_manager.check_for_deleted_rules(rules_data)
 
-                    # Discover and add new entities
-                    await self.entity_manager.discover_and_add_new_entities(rules_data)
+                    # The first refresh runs before the switch platform is set up and registers its
+                    # callback. The platform creates the initial entities itself, so skip discovery then.
+                    if is_initial_update and self.async_add_entities_callback is None:
+                        LOGGER.debug("Skipping entity discovery: switch platform not set up yet")
+                    else:
+                        # Discover and add new entities
+                        await self.entity_manager.discover_and_add_new_entities(rules_data)
 
                 # Update internal collections for backward compatibility
                 self._update_internal_collections(rules_data)
