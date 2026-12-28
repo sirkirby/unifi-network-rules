@@ -225,6 +225,36 @@ class TestCoordinatorDataUpdate:
             mock_fetch.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("initial_done", "callback_set", "expect_discovery"),
+        [
+            (False, False, False),  # First refresh, before the switch platform is set up
+            (False, True, True),  # First successful update happens after platform setup
+            (True, True, True),  # Normal polling
+            (True, False, True),  # Unexpected: must still reach the warning
+        ],
+    )
+    async def test_entity_discovery_waits_for_switch_platform(
+        self, coordinator, initial_done, callback_set, expect_discovery
+    ):
+        """Discovery is skipped only while the switch platform has yet to be set up."""
+        if initial_done:
+            coordinator.state_manager.mark_initial_update_done()
+        coordinator.async_add_entities_callback = Mock() if callback_set else None
+        rules_data = {"port_forwards": [Mock()]}
+
+        with (
+            patch.object(coordinator.data_fetcher, "fetch_all_entity_data", AsyncMock(return_value=rules_data)),
+            patch.object(coordinator.change_detector, "detect_and_fire_changes", AsyncMock(return_value=[])),
+            patch.object(coordinator.entity_manager, "check_for_deleted_rules") as check_deleted,
+            patch.object(coordinator.entity_manager, "discover_and_add_new_entities", AsyncMock()) as discover,
+        ):
+            await coordinator._async_update_data()
+
+        check_deleted.assert_called_once_with(rules_data)
+        assert discover.await_count == int(expect_discovery)
+
+    @pytest.mark.asyncio
     async def test_async_update_data_handles_authentication_in_progress(self, coordinator):
         """Test that update data handles authentication in progress."""
         # Mock authentication in progress
