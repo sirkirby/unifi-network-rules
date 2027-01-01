@@ -1,4 +1,4 @@
-homeassistant==2026.12.2
+homeassistant==2026.12.4
 aiofiles==25.1.0
 aiohttp==3.14.5
 aiounifi==105
